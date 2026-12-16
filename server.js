@@ -2,6 +2,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { Pool } = require('pg');
 const crypto = require('crypto');
 
 // ---------- CONFIG (edit here) ----------
@@ -22,10 +23,93 @@ const PAY_NUMBERS = { // Wave and Orange Money receiving number
 const CURRENCY = 'FCFA';
 // ----------------------------------------
 
-const DB_FILE = path.join(__dirname, 'data.json');
+// PostgreSQL is the source of truth. The in-memory object preserves the existing API logic.
+if (!process.env.DATABASE_URL) {
+  console.error('DATABASE_URL is required. Add your Neon PostgreSQL connection string.');
+  process.exit(1);
+}
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.PGSSL === 'disable' ? false : { rejectUnauthorized: false },
+  max: Number(process.env.PGPOOL_MAX || 10),
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+});
 let db = { users: {}, sessions: {}, adminSessions: {}, predictions: [], requests: [] };
-if (fs.existsSync(DB_FILE)) db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
-const save = () => fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db)) || fs.renameSync(DB_FILE + '.tmp', DB_FILE);
+let saveQueue = Promise.resolve();
+
+async function initDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sp_users (
+      id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sp_sessions (
+      token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES sp_users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS sp_admin_sessions (
+      token TEXT PRIMARY KEY, data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sp_predictions (
+      id TEXT PRIMARY KEY, kickoff BIGINT NOT NULL, data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sp_payment_requests (
+      id TEXT PRIMARY KEY, tx_ref TEXT NOT NULL, status TEXT NOT NULL, created BIGINT NOT NULL, data JSONB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS sp_predictions_kickoff_idx ON sp_predictions(kickoff DESC);
+    CREATE INDEX IF NOT EXISTS sp_requests_created_idx ON sp_payment_requests(created DESC);
+    CREATE INDEX IF NOT EXISTS sp_requests_tx_ref_idx ON sp_payment_requests(LOWER(tx_ref));
+  `);
+  const [users, sessions, admins, predictions, requests] = await Promise.all([
+    pool.query('SELECT data FROM sp_users'),
+    pool.query('SELECT token, user_id FROM sp_sessions'),
+    pool.query('SELECT token, data FROM sp_admin_sessions'),
+    pool.query('SELECT data FROM sp_predictions ORDER BY kickoff DESC'),
+    pool.query('SELECT data FROM sp_payment_requests ORDER BY created DESC'),
+  ]);
+  db.users = Object.fromEntries(users.rows.map(r => [r.data.id, r.data]));
+  db.sessions = Object.fromEntries(sessions.rows.map(r => [r.token, { userId: r.user_id }]));
+  db.adminSessions = Object.fromEntries(admins.rows.map(r => [r.token, r.data]));
+  db.predictions = predictions.rows.map(r => r.data);
+  db.requests = requests.rows.map(r => r.data);
+}
+
+// Keep the current application's data model while committing every change to PostgreSQL.
+// A serialized transaction prevents overlapping saves from replacing one another mid-write.
+function save() {
+  saveQueue = saveQueue.catch(() => {}).then(async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM sp_sessions');
+      await client.query('DELETE FROM sp_admin_sessions');
+      await client.query('DELETE FROM sp_predictions');
+      await client.query('DELETE FROM sp_payment_requests');
+      await client.query('DELETE FROM sp_users');
+      for (const u of Object.values(db.users)) {
+        await client.query('INSERT INTO sp_users(id, phone, data) VALUES($1,$2,$3::jsonb)', [u.id, u.phone, JSON.stringify(u)]);
+      }
+      for (const [t, v] of Object.entries(db.sessions)) {
+        if (db.users[v.userId]) await client.query('INSERT INTO sp_sessions(token,user_id) VALUES($1,$2)', [t, v.userId]);
+      }
+      for (const [t, v] of Object.entries(db.adminSessions)) {
+        await client.query('INSERT INTO sp_admin_sessions(token,data) VALUES($1,$2::jsonb)', [t, JSON.stringify(v)]);
+      }
+      for (const p of db.predictions) {
+        await client.query('INSERT INTO sp_predictions(id,kickoff,data) VALUES($1,$2,$3::jsonb)', [p.id, p.kickoff || 0, JSON.stringify(p)]);
+      }
+      for (const q of db.requests) {
+        await client.query('INSERT INTO sp_payment_requests(id,tx_ref,status,created,data) VALUES($1,$2,$3,$4,$5::jsonb)', [q.id, q.txRef, q.status, q.created || 0, JSON.stringify(q)]);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+  return saveQueue;
+}
 const now = () => Date.now();
 const DAY = 86400000;
 const id = () => crypto.randomBytes(8).toString('hex');
@@ -112,7 +196,7 @@ function visiblePredictions(user) {
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const ip = req.socket.remoteAddress;
   try {
@@ -134,7 +218,7 @@ http.createServer(async (req, res) => {
         const u = { id: id(), name, phone, pass: hash(pw), created: now(), trialEnds: now() + TRIAL_DAYS * DAY, premiumUntil: 0 };
         db.users[u.id] = u;
         const t = token(); db.sessions[t] = { userId: u.id };
-        save();
+        await save();
         return send(res, 200, { user: publicUser(u) }, { 'Set-Cookie': setCookie('sp', t, 30 * 86400) });
       }
 
@@ -142,12 +226,12 @@ http.createServer(async (req, res) => {
         if (limited(ip, 'login', 10)) return send(res, 429, { error: 'Too many attempts. Try later.' });
         const u = Object.values(db.users).find((x) => x.phone === normPhone(b.phone));
         if (!u || !verify(String(b.password || ''), u.pass)) return send(res, 401, { error: 'Wrong phone or password.' });
-        const t = token(); db.sessions[t] = { userId: u.id }; save();
+        const t = token(); db.sessions[t] = { userId: u.id }; await save();
         return send(res, 200, { user: publicUser(u) }, { 'Set-Cookie': setCookie('sp', t, 30 * 86400) });
       }
 
       if (r === 'logout') {
-        delete db.sessions[cookie(req, 'sp')]; save();
+        delete db.sessions[cookie(req, 'sp')]; await save();
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie('sp', '', 0) });
       }
 
@@ -170,7 +254,7 @@ http.createServer(async (req, res) => {
         if (db.requests.some((x) => x.txRef.toLowerCase() === txRef.toLowerCase() && x.status !== 'rejected'))
           return send(res, 409, { error: 'This transaction ID was already submitted.' });
         const reqRow = { id: id(), userId: user.id, name: user.name, phone: user.phone, plan: b.plan, amount: plan.price, method, txRef, payerPhone: normPhone(b.payerPhone), status: 'pending', created: now() };
-        db.requests.push(reqRow); save();
+        db.requests.push(reqRow); await save();
         return send(res, 200, { request: reqRow });
       }
 
@@ -179,7 +263,7 @@ http.createServer(async (req, res) => {
         if (limited(ip, 'admin', 6)) return send(res, 429, { error: 'Too many attempts. Try later.' });
         const a = Buffer.from(String(b.password || '')), c = Buffer.from(ADMIN_PASSWORD);
         if (a.length !== c.length || !crypto.timingSafeEqual(a, c)) return send(res, 401, { error: 'Wrong admin password.' });
-        const t = token(); db.adminSessions[t] = { at: now() }; save();
+        const t = token(); db.adminSessions[t] = { at: now() }; await save();
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie('spa', t, 7 * 86400) });
       }
       if (r.startsWith('admin/')) {
@@ -195,18 +279,18 @@ http.createServer(async (req, res) => {
           const start = Math.max(now(), u.premiumUntil || 0);
           u.premiumUntil = start + PLANS[q.plan].days * DAY;
           q.status = 'approved'; q.handled = now();
-          save(); return send(res, 200, { ok: true });
+          await save(); return send(res, 200, { ok: true });
         }
         if (r === 'admin/reject' && req.method === 'POST') {
           const q = db.requests.find((x) => x.id === b.id);
           if (!q || q.status !== 'pending') return send(res, 400, { error: 'Request not found or already handled.' });
-          q.status = 'rejected'; q.handled = now(); save(); return send(res, 200, { ok: true });
+          q.status = 'rejected'; q.handled = now(); await save(); return send(res, 200, { ok: true });
         }
         if (r === 'admin/grant' && req.method === 'POST') { // manual grant by phone
           const u = Object.values(db.users).find((x) => x.phone === normPhone(b.phone));
           const days = Math.min(Math.max(parseInt(b.days, 10) || 0, 1), 3650);
           if (!u) return send(res, 404, { error: 'No member with that phone.' });
-          u.premiumUntil = Math.max(now(), u.premiumUntil || 0) + days * DAY; save();
+          u.premiumUntil = Math.max(now(), u.premiumUntil || 0) + days * DAY; await save();
           return send(res, 200, { ok: true });
         }
         if (r === 'admin/prediction' && req.method === 'POST') {
@@ -218,15 +302,15 @@ http.createServer(async (req, res) => {
             kickoff: Date.parse(b.kickoff) || now(), result: 'pending', created: now(),
           };
           if (!p.match || !p.pick) return send(res, 400, { error: 'Match and pick are required.' });
-          db.predictions.push(p); save(); return send(res, 200, { prediction: p });
+          db.predictions.push(p); await save(); return send(res, 200, { prediction: p });
         }
         if (r === 'admin/settle' && req.method === 'POST') {
           const p = db.predictions.find((x) => x.id === b.id);
           if (!p || !['win', 'loss', 'void', 'pending'].includes(b.result)) return send(res, 400, { error: 'Invalid.' });
-          p.result = b.result; save(); return send(res, 200, { ok: true });
+          p.result = b.result; await save(); return send(res, 200, { ok: true });
         }
         if (r === 'admin/delete-prediction' && req.method === 'POST') {
-          db.predictions = db.predictions.filter((x) => x.id !== b.id); save(); return send(res, 200, { ok: true });
+          db.predictions = db.predictions.filter((x) => x.id !== b.id); await save(); return send(res, 200, { ok: true });
         }
       }
       return send(res, 404, { error: 'Not found' });
@@ -244,7 +328,17 @@ http.createServer(async (req, res) => {
     console.error(e);
     if (!res.headersSent) send(res, 500, { error: 'Server error' });
   }
-}).listen(PORT, () => {
-  console.log('SportPredict running on http://localhost:' + PORT);
-  if (ADMIN_PASSWORD === 'change-me-now') console.log('WARNING: set ADMIN_PASSWORD before going live.');
 });
+
+(async () => {
+  try {
+    await initDatabase();
+    server.listen(PORT, () => {
+      console.log('SportPredict running on port ' + PORT + ' with Neon PostgreSQL');
+      if (ADMIN_PASSWORD === 'change-me-now') console.log('WARNING: set ADMIN_PASSWORD before going live.');
+    });
+  } catch (err) {
+    console.error('Could not initialize PostgreSQL:', err);
+    process.exit(1);
+  }
+})();
